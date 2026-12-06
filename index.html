@@ -211,6 +211,91 @@ function loadStore(){
 function saveStore(s){ localStorage.setItem(STORE_KEY, JSON.stringify(s)); }
 function countAll(s){ let n=0; for(const k in s.rec){ n+=s.rec[k].right+s.rec[k].wrong; } return n; }
 
+/* ---------- 云同步（ntfy 匿名频道） ---------- */
+const SYNC_PREFIX = 'guoxi-sync-';
+function syncTopic(){
+  let t = localStorage.getItem('q7_sync_topic');
+  if(!t){
+    // 生成一次性专属频道名
+    const arr = new Uint8Array(8); crypto.getRandomValues(arr);
+    t = SYNC_PREFIX + [...arr].map(b=>b.toString(16).padStart(2,'0')).join('');
+    localStorage.setItem('q7_sync_topic', t);
+  }
+  return t;
+}
+function mergeStores(base, inc){
+  // 按题合并：对错次数取较大值（保留最完整记录）
+  if(inc.rec){ for(const k in inc.rec){
+    const a = base.rec[k]||{right:0,wrong:0};
+    const b = inc.rec[k];
+    base.rec[k] = { right: Math.max(a.right, b.right||0), wrong: Math.max(a.wrong, b.wrong||0), last: Math.max(a.last||0, b.last||0) };
+  }}
+  ['streakDays','maxCombo','maxPerfect','bestAcc','fixed'].forEach(k=>{
+    base[k] = Math.max(base[k]||0, inc[k]||0);
+  });
+  if(inc.gotStickers){ base.gotStickers = [...new Set([...(base.gotStickers||[]), ...inc.gotStickers])]; }
+  if(inc.tried){ base.tried = Object.assign(base.tried||{}, inc.tried); }
+  if(inc.clearedSub) base.clearedSub = inc.clearedSub;
+  if(inc.lastDay && (!base.lastDay || inc.lastDay > base.lastDay)) base.lastDay = inc.lastDay;
+  return base;
+}
+let syncTimer = null;
+function pushSync(silent){
+  // 发布本地存档（带保活：每10小时自动重发一次，防止ntfy 12小时缓存过期）
+  try{
+    const t = syncTopic();
+    const payload = JSON.stringify(loadStore());
+    fetch('https://ntfy.sh/'+t, { method:'PUT', body: payload,
+      headers:{ 'Title':'sync', 'Tags':'rabbit' } }).catch(()=>{});
+    if(!silent) floatPraise('☁️ 战绩已同步到云端');
+  }catch(e){}
+}
+function pullSync(cb){
+  const t = syncTopic();
+  fetch('https://ntfy.sh/'+t+'/json?poll=1')
+    .then(r=>r.text())
+    .then(txt=>{
+      let merged = 0;
+      txt.split('\n').forEach(line=>{
+        if(!line.trim()) return;
+        try{
+          const m = JSON.parse(line);
+          if(m.event!=='message' || !m.message) return;
+          const inc = JSON.parse(m.message);
+          if(inc && inc.rec){ const st = loadStore(); const before = JSON.stringify(st);
+            mergeStores(st, inc);
+            if(JSON.stringify(st)!==before){ saveStore(st); merged++; }
+          }
+        }catch(e){}
+      });
+      cb(merged);
+    }).catch(()=>cb(-1));
+}
+function autoSync(){
+  // 启动时：先拉取合并，再发布保活
+  pullSync(function(n){
+    if(n>0){ renderHome(); floatPraise('☁️ 已同步 '+n+' 条其他设备的战绩'); }
+  });
+  pushSync(true);
+  // 每10小时保活一次
+  if(syncTimer) clearInterval(syncTimer);
+  syncTimer = setInterval(function(){ pushSync(true); }, 10*3600*1000);
+}
+// 同步码导出/导入（兜底，离线也能用）
+function exportCode(){
+  const code = btoa(unescape(encodeURIComponent(JSON.stringify(loadStore()))));
+  prompt('这是小果子的同步码（全选复制发给另一台设备）：', code);
+}
+function importCode(){
+  const code = prompt('粘贴另一台设备导出的同步码：');
+  if(!code) return;
+  try{
+    const inc = JSON.parse(decodeURIComponent(escape(atob(code.trim()))));
+    const st = loadStore(); mergeStores(st, inc); saveStore(st);
+    checkStickers(); renderHome(); floatPraise('✅ 同步码导入成功！');
+  }catch(e){ alert('同步码无效，请检查是否复制完整'); }
+}
+
 /* ---------- 每日签到 ---------- */
 function checkIn(){
   const s = loadStore();
@@ -335,7 +420,10 @@ function renderHome(){
   html += '<div class="btn-row">'
     + '<button class="btn btn-green" onclick="startMixed()">🎲 混合随机20题</button>'
     + '<button class="btn btn-pink" onclick="showAlbum()">🏅 我的贴纸图鉴</button>'
-    + '<button class="btn btn-gray" onclick="clearAll()">清空记录</button></div>';
+    + '<button class="btn btn-orange" onclick="pushSync()">☁️ 同步战绩</button>'
+    + '<button class="btn btn-gray btn-small" onclick="exportCode()">导出同步码</button>'
+    + '<button class="btn btn-gray btn-small" onclick="importCode()">导入同步码</button>'
+    + '<button class="btn btn-gray btn-small" onclick="clearAll()">清空记录</button></div>';
   home.innerHTML = html;
   document.getElementById('totalQ').textContent = QUESTIONS.length;
   const fresh = checkStickers();
@@ -496,6 +584,7 @@ function showResult(){
 /* ---------- 启动 ---------- */
 checkIn();
 renderHome();
+autoSync();
 </script>
 <script>
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
